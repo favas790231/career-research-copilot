@@ -1,0 +1,16 @@
+streamlit
+python-dotenv
+pydantic
+langchain-core
+langchain-community
+langchain-groq
+langgraph
+faiss-cpu
+sentence-transformers
+pypdf
+pdf2image
+pytesseract
+pillow
+wikipedia
+arxiv
+ddgs
