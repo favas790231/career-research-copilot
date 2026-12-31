@@ -14,8 +14,8 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("🧠 Career & Research Copilot")
-st.caption("Self-Correcting RAG (Local PDF + Wikipedia + arXiv + Web Search) & ATS Resume Matcher — Powered by Groq")
+st.title(" Career & Research Copilot")
+st.caption("Self-Correcting RAG & ATS Resume Matcher — Powered by Groq")
 
 # Session state
 if "vectorstore" not in st.session_state:
@@ -56,7 +56,7 @@ with tab_rag:
     with st.sidebar:
         st.header("Knowledge Base")
         uploaded_pdfs = st.file_uploader(
-            "Upload PDFs (optional — falls back to Wikipedia, arXiv & Web Search automatically)",
+            "Upload PDFs",
             type=["pdf"],
             accept_multiple_files=True,
         )

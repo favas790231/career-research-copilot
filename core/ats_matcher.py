@@ -1,30 +1,59 @@
+from typing import List
 from pydantic import BaseModel, Field
-from core.llm import smart_llm
+from langchain_core.prompts import ChatPromptTemplate
+
+from core.llm import get_llm
 
 
 class ATSResult(BaseModel):
-    match_score: int = Field(description="ATS match score from 0 to 100")
-    summary: str = Field(description="Brief 2-3 sentence overall match summary")
-    matched_skills: list[str] = Field(description="Skills present in both resume and JD")
-    missing_skills: list[str] = Field(description="Skills required/preferred in JD but missing from resume")
-    improvement_tips: list[str] = Field(description="Short, actionable tips to improve the resume for this JD")
+    match_score: int = Field(
+        description="ATS match score between 0 and 100 based strictly on resume vs JD alignment."
+    )
+    matched_skills: List[str] = Field(
+        description="Skills, tools, and qualifications explicitly present in both the resume and JD."
+    )
+    missing_skills: List[str] = Field(
+        description="Important skills, tools, or requirements from the JD that are missing from the resume."
+    )
+    strengths: List[str] = Field(
+        description="Key strengths in the candidate's resume relevant to this role."
+    )
+    improvement_tips: List[str] = Field(
+        description="Specific, actionable bullet-point improvements to increase ATS match for this JD."
+    )
+    summary: str = Field(
+        description="Concise 2-3 sentence overall evaluation of candidate fit."
+    )
 
 
 def analyze_resume_against_jd(resume_text: str, jd_text: str) -> ATSResult:
-    structured_llm = smart_llm.with_structured_output(ATSResult, method="json_mode")
+    """
+    Compare resume text against a Job Description using structured output
+    with automatic Groq model fallback (120b -> 20b).
+    """
+    prompt_template = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are an expert technical recruiter and ATS (Applicant Tracking System) evaluator. "
+                "Analyze the provided resume strictly against the provided job description. "
+                "Do not invent skills or experience not explicitly supported by the resume.",
+            ),
+            (
+                "human",
+                "### Resume Text:\n{resume_text}\n\n"
+                "### Job Description:\n{jd_text}\n\n"
+                "Provide a fair, evidence-based ATS evaluation matching the required schema.",
+            ),
+        ]
+    )
 
-    prompt = f"""You are an expert ATS (Applicant Tracking System) evaluator.
-Compare the candidate's resume against the job description and return a valid JSON object with EXACTLY these keys:
-- "match_score": integer from 0 to 100
-- "summary": concise 2-sentence overview of the match
-- "matched_skills": list of key skills found in both (max 12 items)
-- "missing_skills": list of required or preferred skills missing from the resume (max 8 items)
-- "improvement_tips": list of 3 to 5 concise, actionable tips (under 15 words each)
+    structured_llm = get_llm(temperature=0, structured_schema=ATSResult)
+    chain = prompt_template | structured_llm
 
-Resume:
-{resume_text}
-
-Job Description:
-{jd_text}
-"""
-    return structured_llm.invoke(prompt)
+    return chain.invoke(
+        {
+            "resume_text": resume_text.strip(),
+            "jd_text": jd_text.strip(),
+        }
+    )

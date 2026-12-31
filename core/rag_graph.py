@@ -1,209 +1,230 @@
-from typing import Literal, TypedDict
-from ddgs import DDGS
-from langchain_community.retrievers import ArxivRetriever, WikipediaRetriever
-from langchain_core.documents import Document
-from langgraph.graph import END, START, StateGraph
+from typing import List, Literal, TypedDict
+from pydantic import BaseModel, Field
 
-from core.llm import fast_llm, smart_llm
+from langchain_core.documents import Document
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_community.utilities import WikipediaAPIWrapper, ArxivAPIWrapper
+from langchain_community.tools import DuckDuckGoSearchRun
+from langgraph.graph import StateGraph, END
+
+from core.llm import get_llm
 
 
 class GraphState(TypedDict):
     question: str
     search_query: str
-    documents: list[Document]
+    documents: List[Document]
     relevant: str
     fallback_source: str
     retries: int
     answer: str
 
 
-def _fetch_web_search(query: str, max_results: int = 3) -> list[Document]:
-    """Keyless metasearch fallback via ddgs for niche tools missing from Wikipedia."""
-    docs: list[Document] = []
-    try:
-        with DDGS() as ddgs:
-            results = ddgs.text(query, max_results=max_results, backend="auto")
-            for r in results or []:
-                title = r.get("title", "Web Result")
-                body = r.get("body", "")
-                if body:
-                    docs.append(
-                        Document(
-                            page_content=f"{title}\n{body}",
-                            metadata={
-                                "source_type": "web",
-                                "source": title,
-                                "href": r.get("href", ""),
-                            },
-                        )
-                    )
-    except Exception:
-        pass
-    return docs
+class GradeDocuments(BaseModel):
+    binary_score: Literal["yes", "no"] = Field(
+        description="Are the retrieved documents relevant to answering the question? 'yes' or 'no'."
+    )
 
 
-def _format_docs(docs: list[Document]) -> str:
-    formatted = []
-    for d in docs:
-        source_type = d.metadata.get("source_type", "unknown")
-        source = d.metadata.get("source") or d.metadata.get("title") or "unknown"
-        formatted.append(f"[{source_type}: {source}]\n{d.page_content}")
-    return "\n\n---\n\n".join(formatted)
+class RouteQuery(BaseModel):
+    source: Literal["wikipedia", "arxiv", "web"] = Field(
+        description="Best external fallback source: 'wikipedia', 'arxiv', or 'web'."
+    )
+    clean_query: str = Field(
+        description="Clean, concise search query without slashes or filler words."
+    )
+
+
+def _clean_search_query(query: str) -> str:
+    return " ".join(query.replace("/", " ").replace("-", " ").split())
 
 
 def build_rag_graph(vectorstore):
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
-    wiki_retriever = WikipediaRetriever(top_k_results=2, doc_content_chars_max=2000)
-    arxiv_retriever = ArxivRetriever(load_max_docs=2, get_full_documents=False)
+    """
+    Build and compile the self-correcting RAG pipeline.
+    Accepts a raw FAISS vectorstore (as passed by app.py).
+    """
+    llm = get_llm(temperature=0)
+    grader_llm = get_llm(temperature=0, structured_schema=GradeDocuments)
+    router_llm = get_llm(temperature=0, structured_schema=RouteQuery)
 
-    def retrieve_local(state: GraphState):
-        docs = retriever.invoke(state["question"])
+    # 1. Retrieve from local FAISS vectorstore
+    def retrieve(state: GraphState):
+        question = state["question"]
+        if not vectorstore:
+            docs = []
+        elif hasattr(vectorstore, "similarity_search"):
+            docs = vectorstore.similarity_search(question, k=4)
+        else:
+            docs = vectorstore.invoke(question)
+
+        # Ignore the dummy placeholder document when no PDFs are uploaded
+        docs = [
+            d for d in docs
+            if d.metadata.get("source_type") != "system"
+        ]
         return {"documents": docs}
 
+    # 2. Grade relevance
     def grade_documents(state: GraphState):
-        docs = state["documents"]
-        if not docs:
-            return {"relevant": "no"}
+        question = state["question"]
+        documents = state.get("documents", [])
 
-        # Skip grading if the only document is the empty-index placeholder
-        if all(d.metadata.get("source_type") == "system" for d in docs):
-            return {"relevant": "no"}
+        if not documents:
+            return {"documents": [], "relevant": "no"}
 
-        context = _format_docs(docs)
-        prompt = f"""You are a strict relevance grader.
-Does the retrieved context below contain enough useful information to directly answer the user's question?
-Reply with ONLY "yes" or "no".
+        grade_prompt = ChatPromptTemplate.from_messages([
+            (
+                "system",
+                "You are a strict relevance grader. Reply 'yes' if the document chunk "
+                "contains useful facts to answer the question; otherwise reply 'no'.",
+            ),
+            ("human", "Question: {question}\n\nDocument Chunk:\n{document}"),
+        ])
+        grader_chain = grade_prompt | grader_llm
 
-Question: {state['question']}
-
-Context:
-{context}
-"""
-        verdict = fast_llm.invoke(prompt).content.strip().lower()
-        return {"relevant": "yes" if verdict.startswith("yes") else "no"}
-
-    def route_after_grade(state: GraphState) -> Literal["generate", "rewrite_and_route"]:
-        if state["relevant"] == "yes":
-            return "generate"
-        return "rewrite_and_route"
-
-    def rewrite_and_route(state: GraphState):
-        prompt = f"""You are a search query optimizer and source router.
-Given the user's question:
-1. Choose the best external source:
-   - "arxiv" ONLY if the user asks for academic/research papers, recent studies, or specific AI/ML papers.
-   - "wikipedia" for general concepts, definitions, algorithms, or tools.
-2. Write a short, clean search query (2 to 6 keywords).
-
-Respond in EXACTLY this format (two lines, nothing else):
-SOURCE: wikipedia
-QUERY: clean keywords here
-
-Question: {state['question']}
-"""
-        raw = fast_llm.invoke(prompt).content.strip()
-        source = "wikipedia"
-        query = state["question"]
-
-        for line in raw.splitlines():
-            upper = line.upper()
-            if upper.startswith("SOURCE:"):
-                val = line.split(":", 1)[1].strip().lower()
-                if val in ("arxiv", "wikipedia"):
-                    source = val
-            elif upper.startswith("QUERY:"):
-                query = line.split(":", 1)[1].strip()
+        filtered_docs = []
+        for doc in documents:
+            try:
+                score = grader_chain.invoke({
+                    "question": question,
+                    "document": doc.page_content,
+                })
+                if score.binary_score == "yes":
+                    filtered_docs.append(doc)
+            except Exception:
+                filtered_docs.append(doc)
 
         return {
+            "documents": filtered_docs,
+            "relevant": "yes" if filtered_docs else "no",
+        }
+
+    # 3. Route decision
+    def decide_to_generate(state: GraphState) -> Literal["generate", "rewrite_and_fallback"]:
+        if state.get("documents"):
+            return "generate"
+        return "rewrite_and_fallback"
+
+    # 4. Fallback search (Wikipedia / arXiv / DuckDuckGo)
+    def rewrite_and_fallback(state: GraphState):
+        question = state["question"]
+
+        route_prompt = ChatPromptTemplate.from_messages([
+            (
+                "system",
+                "Pick the best external search source and write a clean query (no slashes '/'):\n"
+                "- 'arxiv': AI/ML research papers, algorithms, or academic topics\n"
+                "- 'wikipedia': well-known concepts, tools, definitions, or entities\n"
+                "- 'web': tutorials, comparisons, recent updates, or practical guides",
+            ),
+            ("human", "Question: {question}"),
+        ])
+
+        try:
+            decision = (route_prompt | router_llm).invoke({"question": question})
+            source = decision.source
+            clean_query = _clean_search_query(decision.clean_query)
+        except Exception:
+            source = "web"
+            clean_query = _clean_search_query(question)
+
+        docs: List[Document] = []
+
+        try:
+            if source == "wikipedia":
+                wiki = WikipediaAPIWrapper(top_k_results=2, doc_content_chars_max=2500)
+                content = wiki.run(clean_query)
+                if content and content.strip():
+                    docs.append(Document(
+                        page_content=content,
+                        metadata={"source": f"wikipedia: {clean_query}"},
+                    ))
+            elif source == "arxiv":
+                arxiv = ArxivAPIWrapper(top_k_results=2, doc_content_chars_max=2500)
+                content = arxiv.run(clean_query)
+                if content and content.strip():
+                    docs.append(Document(
+                        page_content=content,
+                        metadata={"source": f"arxiv: {clean_query}"},
+                    ))
+        except Exception:
+            pass
+
+        if not docs:
+            source = "web"
+            try:
+                ddg = DuckDuckGoSearchRun()
+                content = ddg.run(clean_query)
+                if content and content.strip():
+                    docs.append(Document(
+                        page_content=content,
+                        metadata={"source": f"web: {clean_query}"},
+                    ))
+            except Exception:
+                pass
+
+        return {
+            "documents": docs,
+            "search_query": clean_query,
             "fallback_source": source,
-            "search_query": query,
             "retries": state.get("retries", 0) + 1,
         }
 
-    def fallback_retrieve(state: GraphState):
-        source = state["fallback_source"]
-        query = state["search_query"] or state["question"]
-        external_docs: list[Document] = []
-
-        if source == "arxiv":
-            try:
-                raw_docs = arxiv_retriever.invoke(query)
-                for d in raw_docs:
-                    title = d.metadata.get("Title", "arXiv paper")
-                    d.metadata["source_type"] = "arxiv"
-                    d.metadata["source"] = title
-                    external_docs.append(d)
-            except Exception:
-                pass
-        else:
-            try:
-                raw_docs = wiki_retriever.invoke(query)
-                for d in raw_docs:
-                    title = d.metadata.get("title", "Wikipedia")
-                    d.metadata["source_type"] = "wikipedia"
-                    d.metadata["source"] = title
-                    external_docs.append(d)
-            except Exception:
-                pass
-
-        # Check if Wikipedia/arXiv actually returned docs containing key terms from the question
-        key_terms = [t.lower().strip("?.,!") for t in state["question"].split() if len(t) > 3]
-        retrieved_text = " ".join(d.page_content.lower() for d in external_docs)
-        has_relevant_external = bool(external_docs) and (
-            not key_terms or any(term in retrieved_text for term in key_terms)
-        )
-
-        # Safety net: if Wikipedia/arXiv returned nothing OR missed the topic, query DuckDuckGo
-        used_source = source
-        if not has_relevant_external:
-            web_docs = _fetch_web_search(query, max_results=3)
-            if web_docs:
-                external_docs = web_docs
-                used_source = "web"
-
-        # Keep real local PDF docs alongside external docs for blended answers
-        local_docs = [
-            d for d in state.get("documents", [])
-            if d.metadata.get("source_type") == "local_pdf"
-        ]
-        return {
-            "documents": local_docs + external_docs,
-            "fallback_source": used_source,
-        }
-
+    # 5. Generate strictly grounded answer
     def generate(state: GraphState):
-        context = _format_docs(state["documents"])
-        if not context.strip():
+        question = state["question"]
+        documents = state.get("documents", [])
+        retries = state.get("retries", 0)
+
+        if not documents:
             return {
                 "answer": "I could not find relevant information in your PDFs, Wikipedia, arXiv, or web search."
             }
 
-        prompt = f"""You are a precise, anti-hallucination research assistant.
-Answer the user's question using ONLY the provided context below.
-Rules:
-- Cite sources inline using the exact bracket tag from the context, e.g. [local_pdf: filename.pdf], [wikipedia: Title], [arxiv: Paper Title], or [web: Page Title].
-- If the provided context does not contain information to answer the question, reply honestly that the provided context does not contain that information. Do NOT make up facts.
+        formatted_chunks = []
+        for doc in documents:
+            src = doc.metadata.get("source", "source")
+            tag = f"[local_pdf: {src}]" if retries == 0 else f"[{src}]"
+            formatted_chunks.append(f"{tag}\n{doc.page_content}")
 
-Question: {state['question']}
+        context = "\n\n---\n\n".join(formatted_chunks)
 
-Context:
-{context}
-"""
-        answer = smart_llm.invoke(prompt).content.strip()
-        return {"answer": answer}
+        gen_prompt = ChatPromptTemplate.from_messages([
+            (
+                "system",
+                "You are the Career & Research Copilot AI assistant. "
+                "Do not confuse yourself with candidates mentioned inside uploaded PDFs. "
+                "Answer using ONLY the provided context and cite sources inline using the exact bracket tag provided "
+                "(e.g., [local_pdf: filename.pdf], [wikipedia: ...], [arxiv: ...], [web: ...]). "
+                "If the context does not contain the answer, say so clearly without guessing.",
+            ),
+            ("human", "Context:\n{context}\n\nQuestion: {question}\n\nAnswer:"),
+        ])
+
+        response = (gen_prompt | llm).invoke({
+            "context": context,
+            "question": question,
+        })
+        return {"answer": response.content}
 
     workflow = StateGraph(GraphState)
-    workflow.add_node("retrieve_local", retrieve_local)
+    workflow.add_node("retrieve", retrieve)
     workflow.add_node("grade_documents", grade_documents)
-    workflow.add_node("rewrite_and_route", rewrite_and_route)
-    workflow.add_node("fallback_retrieve", fallback_retrieve)
+    workflow.add_node("rewrite_and_fallback", rewrite_and_fallback)
     workflow.add_node("generate", generate)
 
-    workflow.add_edge(START, "retrieve_local")
-    workflow.add_edge("retrieve_local", "grade_documents")
-    workflow.add_conditional_edges("grade_documents", route_after_grade)
-    workflow.add_edge("rewrite_and_route", "fallback_retrieve")
-    workflow.add_edge("fallback_retrieve", "generate")
+    workflow.set_entry_point("retrieve")
+    workflow.add_edge("retrieve", "grade_documents")
+    workflow.add_conditional_edges(
+        "grade_documents",
+        decide_to_generate,
+        {
+            "generate": "generate",
+            "rewrite_and_fallback": "rewrite_and_fallback",
+        },
+    )
+    workflow.add_edge("rewrite_and_fallback", "generate")
     workflow.add_edge("generate", END)
 
     return workflow.compile()
